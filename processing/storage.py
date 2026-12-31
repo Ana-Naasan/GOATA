@@ -203,6 +203,29 @@ class Store:
         atomic_json(self.jobs_dir / job_id / "record.json", record, self.record_limit)
         self.records = {**self.records, job_id: record}
 
+    def resume(self, job_id, digest) -> bool:
+        """Requeue an interrupted job if its identity and input still match."""
+        try:
+            normalized_id = identifier(job_id)
+            with self.lock:
+                record = self.records.get(normalized_id)
+                if record is None or record.get("input_digest") != digest:
+                    return False
+                job = record["job"]
+                if (job.get("status") != "failed"
+                        or not isinstance(job.get("error"), dict)
+                        or job["error"].get("code") != "WORKER_INTERRUPTED"
+                        or any(other_id != normalized_id and other["job"]["status"] in ACTIVE
+                               for other_id, other in self.records.items())):
+                    return False
+                updated_job = {key: value for key, value in job.items() if key != "error"}
+                updated_job.update(status="pending", stage="queued", updated_at=now())
+                updated = {**record, "job": updated_job}
+                self._write(normalized_id, updated)
+                return True
+        except Exception:
+            return False
+
     def start(self, job_id):
         with self.lock:
             record = self.read(job_id)
